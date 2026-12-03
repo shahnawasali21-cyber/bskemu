@@ -1,38 +1,57 @@
-name: Restore Bluesky Backup + Launch
+name: Bluesky - Restore backups for logged-in accounts
 
 on:
   workflow_dispatch:
     inputs:
-      device:
-        description: "Which device backup to restore (same name used when the backup was made)"
-        type: choice
-        default: "Infinix Smart 8 Plus"
-        options:
-          - "Infinix Smart 8 Plus"
-          - "Infinix Hot 40 Pro"
-          - "Infinix Note 30"
-          - "Samsung Galaxy S24 Ultra"
-          - "Samsung Galaxy S23"
-          - "Samsung Galaxy A54 5G"
-          - "Samsung Galaxy A15"
-          - "Samsung Galaxy M34 5G"
-          - "vivo V29"
-          - "vivo V27"
-          - "vivo Y36"
-          - "vivo Y27"
-          - "vivo X90 Pro"
+      limit:
+        description: "Max accounts to restore this run (0 = all rows marked logged in)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: write
 
 jobs:
-  restore-launch:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: List accounts marked logged in
+        id: p
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '0' }}
+        run: |
+          ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode loggedin --limit "$LIMIT")"
+          echo "Row numbers to restore: $ROWS"
+          echo "rows=$ROWS" >> "$GITHUB_OUTPUT"
+
+  restore:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]'
+    name: Restore row ${{ matrix.idx }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        idx: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
-      CHOICE: ${{ github.event.inputs.device }}
+      IDX: ${{ matrix.idx }}
       RCLONE_REMOTE: mega
       MEGA_BACKUP_DIR: blueskybackup
-      PKG: xyz.blueskyweb.app
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Load account row
+        run: |
+          python3 blueskyworkflow/csvtool.py get "$IDX"
+          python3 blueskyworkflow/csvtool.py restoredevice "$IDX"
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -44,19 +63,35 @@ jobs:
           curl -fsSL https://rclone.org/install.sh | sudo bash
           rclone version
 
-      - name: Download backup from Mega
+      - name: Find this account's backup on Mega
+        id: chk
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
-          mkdir -p ~/.config/rclone "$RUNNER_TEMP/backup"
+          mkdir -p ~/.config/rclone
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
+          SAFE_USER="$(printf '%s' "$BSKY_USER" | tr -c 'A-Za-z0-9._@-' '_')"
+          BACKUP_NAME="${CHOICE} - ${SAFE_USER}.tar.zst"
+          echo "BACKUP_NAME=$BACKUP_NAME" >> "$GITHUB_ENV"
           echo "== Backups on Mega =="
-          rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" || true
-          timeout 3000 rclone copyto "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${CHOICE}.tar.zst" "$RUNNER_TEMP/backup/restore.tar.zst" --retries 5 -v --stats 20s --stats-one-line
+          rclone lsf "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" || true
+          if rclone lsf "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" | grep -Fxq "$BACKUP_NAME"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No backup named '$BACKUP_NAME' found"
+          fi
+
+      - name: Download backup from Mega
+        if: steps.chk.outputs.exists == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/backup"
+          timeout 3000 rclone copyto "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" "$RUNNER_TEMP/backup/restore.tar.zst" --retries 5 -v --stats 20s --stats-one-line
           ls -l "$RUNNER_TEMP/backup"
 
       - name: Extract backup
+        if: steps.chk.outputs.exists == 'true'
         run: |
           SDK=/usr/local/lib/android/sdk
           sudo rm -rf "$SDK/emulator"
@@ -65,10 +100,14 @@ jobs:
           rm -f "$RUNNER_TEMP/backup/restore.tar.zst"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.android"
           ls -la "$HOME/.android/avd"
-          ls "$SDK/system-images"
           df -h /
 
-      - name: Boot restored emulator, launch Bluesky, screenshot
+      - name: Boot restored emulator, check session (log in only if needed)
+        id: ensure
+        if: steps.chk.outputs.exists == 'true'
+        continue-on-error: true
+        env:
+          BSKY_SHOT: restored_logged_in.png
         run: |
           set +e
           set -u
@@ -76,7 +115,6 @@ jobs:
           export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK" ANDROID_AVD_HOME="$HOME/.android/avd"
           export PATH="$SDK/platform-tools:$PATH"
           mkdir -p screenshots
-
           log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
           AVD="$(ls "$HOME/.android/avd" | grep '\.ini$' | head -n1 | sed 's/\.ini$//')"
@@ -86,7 +124,6 @@ jobs:
           adb start-server
           nohup "$SDK/emulator/emulator" -avd "$AVD" -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot -writable-system > screenshots/emulator.log 2>&1 &
 
-          # wait for adb, restarting the adb server if it stays offline
           n=0
           until [ "$(adb get-state 2>/dev/null | tr -d '\r')" = "device" ]; do
             n=$((n + 1))
@@ -106,62 +143,74 @@ jobs:
             tries=$((tries + 1)); (( tries >= 90 )) && { log "ERROR: package manager never answered"; exit 1; }
             sleep 1
           done
-          log "emulator booted and package manager answering"
-
-          log "== device identity after restore =="
-          adb shell getprop ro.product.model | tr -d '\r'
-          adb shell getprop ro.product.brand | tr -d '\r'
-          adb shell getprop ro.product.manufacturer | tr -d '\r'
-          adb shell getprop ro.build.version.sdk | tr -d '\r'
+          log "emulator booted; model: $(adb shell getprop ro.product.model | tr -d '\r')"
           adb shell getprop ro.product.model | tr -d '\r' > screenshots/model_after_restore.txt
 
-          adb shell pm list packages | tr -d '\r' | grep "$PKG" || { log "ERROR: $PKG not installed in restored emulator"; exit 1; }
+          adb shell pm list packages | tr -d '\r' | grep xyz.blueskyweb.app || { log "ERROR: Bluesky not installed in restored emulator"; exit 1; }
 
-          adb shell input keyevent KEYCODE_WAKEUP
-          adb shell input keyevent 82
-          adb shell input keyevent KEYCODE_HOME
-          sleep 5
-
-          is_foreground() {
-            adb shell dumpsys window 2>/dev/null | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' | grep -q "$PKG"
-          }
-
-          log "launching $PKG"
-          adb shell am force-stop "$PKG"
-          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1
-
-          launched=0
-          for i in $(seq 1 45); do
-            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')"
-            if [ -n "$PID" ] && is_foreground; then launched=1; break; fi
-            sleep 2
-          done
-
-          if [ "$launched" -eq 1 ]; then
-            log "Bluesky is running (pid $PID) and in the foreground; waiting 10s to confirm it stays up"
-            sleep 10
-            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')"
-            if [ -n "$PID" ] && is_foreground; then
-              adb exec-out screencap -p > screenshots/bluesky_launched.png
-              adb shell dumpsys window | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' > screenshots/focus.txt
-              log "VERIFIED: Bluesky launched and still foreground. Screenshot saved."
-              adb emu kill || true
-              exit 0
-            fi
-          fi
-
-          log "FAILED: Bluesky did not stay launched"
-          adb exec-out screencap -p > screenshots/launch_FAILED.png
-          adb logcat -d -b crash 2>/dev/null | tail -n 60 > screenshots/crash_log.txt || true
-          adb shell dumpsys window | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' > screenshots/focus.txt || true
+          python3 blueskyworkflow/bsky_ui.py login screenshots
+          RC=$?
+          log "session check: $(cat screenshots/login_reason.txt 2>/dev/null)"
           adb emu kill || true
-          exit 1
+          exit $RC
 
-      - name: Upload Screenshots
+      - name: Write result for this row
+        if: always()
+        env:
+          BACKUP_EXISTS: ${{ steps.chk.outputs.exists }}
+        run: |
+          mkdir -p results
+          if [ "$BACKUP_EXISTS" = "false" ]; then
+            FINAL=failed
+          elif [ -f screenshots/login_status.txt ]; then
+            FINAL="$(cat screenshots/login_status.txt)"
+          else
+            echo "emulator/infrastructure problem - leaving this row unchanged"
+            exit 0
+          fi
+          python3 blueskyworkflow/csvtool.py result "$IDX" "$FINAL" "${CHOICE:-}" results
+
+      - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bluesky-launch
+          name: restore-shots-${{ matrix.idx }}
           path: screenshots/
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Upload row result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-restore-${{ matrix.idx }}
+          path: results/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  update-csv:
+    needs: [prepare, restore]
+    if: always() && needs.prepare.outputs.rows != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download row results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Update CSV and commit
+        run: |
+          python3 blueskyworkflow/csvtool.py apply results
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add blueskyworkflow/bskyacc.csv
+          if git diff --cached --quiet; then
+            echo "CSV unchanged"
+          else
+            git commit -m "Update Bluesky account status after restore"
+            git pull --rebase
+            git push
+          fi
