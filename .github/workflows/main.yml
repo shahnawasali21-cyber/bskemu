@@ -31,11 +31,11 @@ on:
 jobs:
   install-bluesky:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     env:
       CHOICE: ${{ github.event.inputs.device || 'Infinix Smart 8 Plus' }}
       BUILD_OVERRIDE: ${{ github.event.inputs.build_number }}
-      RCLONE_REMOTE: mega            # <-- name of your remote inside the RCLONE_CONF secret
+      RCLONE_REMOTE: mega
       MEGA_FOLDER: blueskyapk
       MEGA_FILE: bluesky-backup.zip
 
@@ -45,7 +45,6 @@ jobs:
 
       - name: Resolve device profile
         run: |
-          # fields: marketing name|model|brand|manufacturer|build number|product name|device codename|width|height|density
           case "$CHOICE" in
             "Infinix Smart 8 Plus")     P="Infinix Smart 8 Plus|Infinix Smart 8 Plus|Infinix|INFINIX|X6526-H894A-U-GL-240115V1|X6526-GL|Infinix-X6526|720|1612|270" ;;
             "Infinix Hot 40 Pro")       P="Infinix Hot 40 Pro|Infinix Hot 40 Pro|Infinix|INFINIX|X6837-H8917ABCD-U-GL-240102V1|X6837-GL|Infinix-X6837|1080|2460|400" ;;
@@ -102,7 +101,7 @@ jobs:
           ls -l apk
           unzip -o "apk/${MEGA_FILE}" -d apk/bluesky
           echo "== Extracted files =="
-          find apk/bluesky -type f -name '*.apk' -o -type f -name 'version.txt'
+          find apk/bluesky -type f \( -name '*.apk' -o -name 'version.txt' \)
           cat "$(find apk/bluesky -name version.txt | head -n1)" 2>/dev/null || true
 
       - name: Create helper scripts
@@ -142,11 +141,12 @@ jobs:
           FP="${BRAND}/${PNAME}/${CODE}:13/TP1A.220624.014/${BUILD}:user/release-keys"
 
           wait_boot() {
-            sleep 5
-            adb wait-for-device
+            sleep 10
             local n=0
-            until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
-              sleep 2; n=$((n+1)); [ "$n" -gt 120 ] && { echo "boot timeout"; return 1; }
+            until [ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+              adb reconnect offline >/dev/null 2>&1 || true
+              sleep 5; n=$((n+1))
+              if [ "$n" -gt 60 ]; then echo "boot timeout"; adb devices; return 1; fi
             done
             sleep 5
           }
@@ -206,17 +206,18 @@ jobs:
           APKDIR="$(dirname "$BASE")"
           mapfile -t APKS < <(ls "$APKDIR"/*.apk)
           echo "APK files to install:"; printf '  %s\n' "${APKS[@]}"
-          echo "Device ABI list: $(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
 
-          if ! adb install-multiple -r -d "${APKS[@]}"; then
-            echo "First attempt failed, retrying with --abi armeabi-v7a"
-            adb install-multiple -r -d --abi armeabi-v7a "${APKS[@]}" || { echo "INSTALL FAILED"; exit 1; }
+          ABIS="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          echo "Device ABI list: $ABIS"
+          if ! echo "$ABIS" | grep -q 'armeabi-v7a\|arm64-v8a'; then
+            echo "WARNING: this image has no ARM translation; the armeabi_v7a split will not install."
           fi
+
+          adb install-multiple -r -d "${APKS[@]}" || { echo "INSTALL FAILED"; exit 1; }
 
           echo "== Installed Bluesky packages =="
           adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee "$OUT/bluesky_package.txt"
 
-          # Go home, then open the app drawer so the icon is visible
           adb shell input keyevent KEYCODE_HOME
           sleep 3
           adb shell input swipe "$SWIPE_X" "$SWIPE_Y1" "$SWIPE_X" "$SWIPE_Y2" 300
@@ -243,12 +244,9 @@ jobs:
           script: |
             mkdir -p screenshots
 
-            # 1) Spoof the selected device
-            bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" > screenshots/set_model_log.txt 2>&1 || echo "Model patch failed, continuing"
-            cat screenshots/set_model_log.txt
+            timeout 900 bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt || echo "Model patch failed, continuing"
             adb shell "settings put global device_name '$DEVICE_MARKET'" || true
 
-            # 2) Make the device ready
             adb shell wm size ${SCREEN_W}x${SCREEN_H}
             adb shell wm density ${SCREEN_DPI}
             adb shell settings put global stay_on_while_plugged_in 7
@@ -258,9 +256,7 @@ jobs:
             adb shell input keyevent KEYCODE_HOME
             sleep 10
 
-            # 3) Install Bluesky and screenshot the icon
-            bash scripts/install-bluesky.sh > screenshots/install_log.txt 2>&1 || echo "Bluesky install failed, see install_log.txt"
-            cat screenshots/install_log.txt
+            bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt
 
             adb shell getprop ro.product.model > screenshots/model.txt
             adb shell getprop ro.product.brand >> screenshots/model.txt
