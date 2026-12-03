@@ -16,7 +16,11 @@
             echo "WARNING: this image has no ARM translation; the armeabi_v7a split will not install."
           fi
 
-          adb install-multiple -r -d "${APKS[@]}" || { echo "INSTALL FAILED"; exit 1; }
+          if ! adb install-multiple -r -d "${APKS[@]}"; then
+            echo "Full install failed (no ARM support on this image). Retrying without the ARM split."
+            mapfile -t APKS2 < <(ls "$APKDIR"/*.apk | grep -v -E 'armeabi|arm64')
+            adb install-multiple -r -d "${APKS2[@]}" || { echo "INSTALL FAILED"; exit 1; }
+          fi
 
           echo "== Installed Bluesky packages =="
           adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee "$OUT/bluesky_package.txt"
