@@ -1,15 +1,14 @@
-name: Emulator - Spoof Device + Install Bluesky + Backup to Mega
+name: Bluesky - Login accounts from CSV + Backup to Mega
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       device:
-        description: "Device to spoof (also becomes the backup file name)"
+        description: "Device to spoof (random = a random one per account; a device already in the CSV row wins)"
         type: choice
-        default: "Infinix Smart 8 Plus"
+        default: "random"
         options:
+          - "random"
           - "Infinix Smart 8 Plus"
           - "Infinix Hot 40 Pro"
           - "Infinix Note 30"
@@ -32,17 +31,48 @@ on:
           - "33"
           - "34"
           - "35"
+      limit:
+        description: "Max accounts to process this run (0 = all pending)"
+        required: false
+        default: "0"
       build_number:
         description: "Optional: override Build number (leave empty to use the preset; avoid | and &)"
         required: false
         default: ""
 
+permissions:
+  contents: write
+
 jobs:
-  install-bluesky:
+  prepare:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    outputs:
+      rows: ${{ steps.p.outputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: List accounts that still need login
+        id: p
+        env:
+          LIMIT: ${{ github.event.inputs.limit || '0' }}
+        run: |
+          ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode pending --limit "$LIMIT")"
+          echo "Row numbers to process: $ROWS"
+          echo "rows=$ROWS" >> "$GITHUB_OUTPUT"
+
+  login:
+    needs: prepare
+    if: needs.prepare.outputs.rows != '[]'
+    name: Login row ${{ matrix.idx }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        idx: ${{ fromJSON(needs.prepare.outputs.rows) }}
     env:
-      CHOICE: ${{ github.event.inputs.device || 'Infinix Smart 8 Plus' }}
+      IDX: ${{ matrix.idx }}
+      INPUT_DEVICE: ${{ github.event.inputs.device || 'random' }}
       API_LEVEL: ${{ github.event.inputs.api_level || '33' }}
       BUILD_OVERRIDE: ${{ github.event.inputs.build_number }}
       RCLONE_REMOTE: mega
@@ -52,6 +82,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Load account row + pick device
+        run: |
+          python3 blueskyworkflow/csvtool.py get "$IDX"
+          python3 blueskyworkflow/csvtool.py device "$IDX" "$INPUT_DEVICE"
 
       - name: Resolve device profile
         run: |
@@ -88,7 +123,7 @@ jobs:
             echo "SWIPE_Y1=$((H*92/100))"
             echo "SWIPE_Y2=$((H*25/100))"
           } >> "$GITHUB_ENV"
-          echo "Selected: $CHOICE -> $P (build: $BUILD)"
+          echo "Selected: $CHOICE (build: $BUILD)"
 
       - name: Enable KVM
         run: |
@@ -109,7 +144,6 @@ jobs:
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
           timeout 900 rclone copyto "${RCLONE_REMOTE}:${MEGA_FILE}" apk/bluesky-backup.zip --retries 5 -v --stats 10s --stats-one-line
-          ls -l apk
           unzip -o apk/bluesky-backup.zip -d apk/bluesky
           echo "== Extracted files =="
           find apk/bluesky -type f \( -name '*.apk' -o -name 'version.txt' \)
@@ -118,7 +152,6 @@ jobs:
         run: |
           mkdir -p scripts
 
-          # ---------- AVD hardware identity ----------
           cat > scripts/patch-avd.sh <<'SCRIPT'
           #!/usr/bin/env bash
           set -uo pipefail
@@ -136,7 +169,6 @@ jobs:
           grep -E '^(hw.device|hw.lcd)' "$CFG"
           SCRIPT
 
-          # ---------- common helpers ----------
           cat > scripts/common.sh <<'SCRIPT'
           log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
@@ -183,7 +215,6 @@ jobs:
           }
           SCRIPT
 
-          # ---------- screenshot of the app drawer ----------
           cat > scripts/shot.sh <<'SCRIPT'
           #!/usr/bin/env bash
           set -uo pipefail
@@ -199,7 +230,6 @@ jobs:
           ls -l "screenshots/${NAME}.png"
           SCRIPT
 
-          # ---------- install Bluesky ----------
           cat > scripts/install-bluesky.sh <<'SCRIPT'
           #!/usr/bin/env bash
           set -uo pipefail
@@ -207,7 +237,7 @@ jobs:
           mkdir -p screenshots
 
           wait_ready || { log "ERROR: emulator not ready"; exit 1; }
-          log "emulator ready (boot_completed=1, package manager answering)"
+          log "emulator ready"
           log "Android SDK level: $(adb shell getprop ro.build.version.sdk | tr -d '\r')"
           DEVICE_ABIS="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
           log "Device ABI list: $DEVICE_ABIS"
@@ -216,19 +246,14 @@ jobs:
           [ -n "$FIRST" ] || { log "ERROR: no apk found"; find apk; exit 1; }
           APKDIR="$(dirname "$FIRST")"
           mapfile -t APKS < <(ls "$APKDIR"/*.apk)
-          log "installing ${#APKS[@]} apk file(s):"; printf '  %s\n' "${APKS[@]}"
-
+          log "installing ${#APKS[@]} apk file(s)"
           log "CPU splits in zip:"
-          ls "$APKDIR" | grep -i -E 'x86|arm' || log "  (none named x86/arm - single universal apk or no native split)"
+          ls "$APKDIR" | grep -i -E 'x86|arm' || log "  (none named x86/arm)"
 
           if [ "${#APKS[@]}" -eq 1 ]; then
             adb install -r -g "${APKS[0]}" || { log "ERROR: adb install failed"; exit 1; }
           else
-            adb install-multiple -r -g "${APKS[@]}" || {
-              log "ERROR: adb install-multiple failed."
-              log "If the error says NO_MATCHING_ABIS, the zip has no CPU split this emulator can run (device ABIs: $DEVICE_ABIS)."
-              exit 1
-            }
+            adb install-multiple -r -g "${APKS[@]}" || { log "ERROR: adb install-multiple failed (device ABIs: $DEVICE_ABIS)"; exit 1; }
           fi
 
           adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee screenshots/bluesky_package.txt
@@ -240,7 +265,6 @@ jobs:
           bash scripts/shot.sh bluesky_installed_icon
           SCRIPT
 
-          # ---------- build.prop spoof (reboots the emulator) ----------
           cat > scripts/set-model.sh <<'SCRIPT'
           #!/usr/bin/env bash
           set -uo pipefail
@@ -298,41 +322,43 @@ jobs:
           adb shell getprop ro.build.display.id
           SCRIPT
 
-          # ---------- whole sequence; aborts (so NO backup is made) if install or spoof fails ----------
+          # install -> spoof -> login; any failure aborts so NO backup is made
           cat > scripts/run-all.sh <<'SCRIPT'
           #!/usr/bin/env bash
           set -uo pipefail
           source scripts/common.sh
           mkdir -p screenshots
 
-          # 1) install Bluesky + icon screenshot
           if ! bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt; then
-            echo "ABORT: Bluesky install failed - no backup will be made"; exit 1
+            echo "ABORT: Bluesky install failed"; exit 1
           fi
 
-          # 2) spoof the selected device (reboots twice)
           if ! bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt; then
-            echo "ABORT: spoof failed - no backup will be made"; exit 1
+            echo "ABORT: spoof failed"; exit 1
           fi
           GOT="$(adb shell getprop ro.product.model | tr -d '\r')"
           if [ "$GOT" != "$DEVICE_MODEL" ]; then
-            echo "ABORT: model is '$GOT', expected '$DEVICE_MODEL' - no backup will be made"; exit 1
+            echo "ABORT: model is '$GOT', expected '$DEVICE_MODEL'"; exit 1
           fi
 
           adb shell wm size "${SCREEN_W}x${SCREEN_H}"
           adb shell wm density "${SCREEN_DPI}"
 
-          # 3) Bluesky must still be installed after the spoof reboots
           adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' > screenshots/bluesky_package_after_spoof.txt || true
           if ! grep -q 'xyz.blueskyweb.app' screenshots/bluesky_package_after_spoof.txt; then
-            echo "ABORT: Bluesky missing after spoof - no backup will be made"; exit 1
+            echo "ABORT: Bluesky missing after spoof"; exit 1
           fi
           bash scripts/shot.sh bluesky_after_spoof
 
-          adb shell getprop ro.product.model > screenshots/model.txt
-          adb shell getprop ro.product.brand >> screenshots/model.txt
+          # login (BSKY_USER / BSKY_PASS come from the CSV row)
+          if python3 blueskyworkflow/bsky_ui.py login screenshots; then
+            echo "login OK: $(cat screenshots/login_reason.txt)"
+          else
+            echo "ABORT: login failed: $(cat screenshots/login_reason.txt 2>/dev/null)"; exit 1
+          fi
 
-          # flush guest disk before the emulator is stopped and packed
+          # make sure the session is written to disk before the emulator is stopped and packed
+          adb shell am force-stop xyz.blueskyweb.app
           adb shell sync
           sleep 5
           echo "run-all finished OK"
@@ -340,7 +366,9 @@ jobs:
 
           chmod +x scripts/*.sh
 
-      - name: Start Emulator, Install Bluesky, Spoof
+      - name: Start Emulator, Install Bluesky, Spoof, Login
+        id: emu
+        continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ github.event.inputs.api_level || '33' }}
@@ -357,29 +385,92 @@ jobs:
           disable-animations: true
           script: bash scripts/run-all.sh
 
+      - name: Read login result
+        id: login
+        if: always()
+        run: |
+          S="$(cat screenshots/login_status.txt 2>/dev/null || echo failed)"
+          echo "status=$S" >> "$GITHUB_OUTPUT"
+          echo "login status: $S"
+          echo "reason: $(cat screenshots/login_reason.txt 2>/dev/null || echo 'emulator step ended before login finished')"
+
       - name: Pack backup (AVD + emulator + system image)
+        id: pack
+        if: always() && steps.login.outputs.status == 'logged in'
+        continue-on-error: true
         run: |
           SDK=/usr/local/lib/android/sdk
+          SAFE_USER="$(printf '%s' "$BSKY_USER" | tr -c 'A-Za-z0-9._@-' '_')"
+          BACKUP_NAME="${CHOICE} - ${SAFE_USER}.tar.zst"
+          echo "BACKUP_NAME=$BACKUP_NAME" >> "$GITHUB_ENV"
           rm -rf "$HOME"/.android/avd/*.avd/*.lock
-          ls -la "$HOME/.android/avd"
           du -sh "$HOME/.android/avd" "$SDK/emulator" "$SDK/system-images/android-${API_LEVEL}"
           mkdir -p "$RUNNER_TEMP/backup"
-          OUT="$RUNNER_TEMP/backup/${CHOICE}.tar.zst"
+          OUT="$RUNNER_TEMP/backup/${BACKUP_NAME}"
           tar -S -C / -cf - "${HOME#/}/.android/avd" "${SDK#/}/emulator" "${SDK#/}/system-images/android-${API_LEVEL}" | zstd -T0 -3 -o "$OUT"
           ls -l "$OUT"
 
       - name: Upload backup to Mega
+        id: upload
+        if: always() && steps.pack.outcome == 'success'
+        continue-on-error: true
         run: |
-          OUT="$RUNNER_TEMP/backup/${CHOICE}.tar.zst"
-          timeout 3300 rclone copyto "$OUT" "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${CHOICE}.tar.zst" --retries 5 -v --stats 20s --stats-one-line
+          OUT="$RUNNER_TEMP/backup/${BACKUP_NAME}"
+          timeout 3300 rclone copyto "$OUT" "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${BACKUP_NAME}" --retries 5 -v --stats 20s --stats-one-line
           echo "== Backups now on Mega =="
           rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}"
 
-      - name: Upload Screenshots
+      - name: Write result for this row
+        if: always()
+        env:
+          LOGIN_STATUS: ${{ steps.login.outputs.status }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          FINAL=failed
+          if [ "$LOGIN_STATUS" = "logged in" ] && [ "$UPLOAD_OUTCOME" = "success" ]; then FINAL="logged in"; fi
+          python3 blueskyworkflow/csvtool.py result "$IDX" "$FINAL" "${CHOICE:-}" results
+
+      - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bluesky-install
+          name: shots-${{ matrix.idx }}
           path: screenshots/
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Upload row result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.idx }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 1
+
+  update-csv:
+    needs: [prepare, login]
+    if: always() && needs.prepare.outputs.rows != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download row results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - name: Update CSV and commit
+        run: |
+          python3 blueskyworkflow/csvtool.py apply results
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add blueskyworkflow/bskyacc.csv
+          if git diff --cached --quiet; then
+            echo "CSV unchanged"
+          else
+            git commit -m "Update Bluesky account status"
+            git pull --rebase
+            git push
+          fi
