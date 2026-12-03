@@ -1,4 +1,4 @@
-name: Emulator - Spoof Device + Install Bluesky
+name: Emulator - Spoof Device + Install Bluesky + Backup to Mega
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: "Device to spoof"
+        description: "Device to spoof (also becomes the backup file name)"
         type: choice
         default: "Infinix Smart 8 Plus"
         options:
@@ -26,7 +26,7 @@ on:
       api_level:
         description: "Android API level (Bluesky needs 32 or newer)"
         type: choice
-        default: "32"
+        default: "33"
         options:
           - "32"
           - "33"
@@ -40,12 +40,14 @@ on:
 jobs:
   install-bluesky:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CHOICE: ${{ github.event.inputs.device || 'Infinix Smart 8 Plus' }}
+      API_LEVEL: ${{ github.event.inputs.api_level || '33' }}
       BUILD_OVERRIDE: ${{ github.event.inputs.build_number }}
       RCLONE_REMOTE: mega
       MEGA_FILE: blueskyapk/bluesky-backup.zip
+      MEGA_BACKUP_DIR: blueskybackup
 
     steps:
       - name: Checkout
@@ -149,7 +151,6 @@ jobs:
             return 0
           }
 
-          # sys.boot_completed can be 1 before the package manager answers, so poll pm too
           wait_pm() {
             local tries=0
             until adb shell pm list packages 2>&1 | grep -q '^package:'; do
@@ -160,7 +161,6 @@ jobs:
             return 0
           }
 
-          # Wait until adb reports state "device". If it stays offline, restart the adb server
           wait_device() {
             local n=0
             until [ "$(adb get-state 2>/dev/null | tr -d '\r')" = "device" ]; do
@@ -218,7 +218,6 @@ jobs:
           mapfile -t APKS < <(ls "$APKDIR"/*.apk)
           log "installing ${#APKS[@]} apk file(s):"; printf '  %s\n' "${APKS[@]}"
 
-          # Which CPU splits are in the zip? (a universal/x86_64 bundle should list x86_64)
           log "CPU splits in zip:"
           ls "$APKDIR" | grep -i -E 'x86|arm' || log "  (none named x86/arm - single universal apk or no native split)"
 
@@ -299,12 +298,52 @@ jobs:
           adb shell getprop ro.build.display.id
           SCRIPT
 
+          # ---------- whole sequence; aborts (so NO backup is made) if install or spoof fails ----------
+          cat > scripts/run-all.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          source scripts/common.sh
+          mkdir -p screenshots
+
+          # 1) install Bluesky + icon screenshot
+          if ! bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt; then
+            echo "ABORT: Bluesky install failed - no backup will be made"; exit 1
+          fi
+
+          # 2) spoof the selected device (reboots twice)
+          if ! bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt; then
+            echo "ABORT: spoof failed - no backup will be made"; exit 1
+          fi
+          GOT="$(adb shell getprop ro.product.model | tr -d '\r')"
+          if [ "$GOT" != "$DEVICE_MODEL" ]; then
+            echo "ABORT: model is '$GOT', expected '$DEVICE_MODEL' - no backup will be made"; exit 1
+          fi
+
+          adb shell wm size "${SCREEN_W}x${SCREEN_H}"
+          adb shell wm density "${SCREEN_DPI}"
+
+          # 3) Bluesky must still be installed after the spoof reboots
+          adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' > screenshots/bluesky_package_after_spoof.txt || true
+          if ! grep -q 'xyz.blueskyweb.app' screenshots/bluesky_package_after_spoof.txt; then
+            echo "ABORT: Bluesky missing after spoof - no backup will be made"; exit 1
+          fi
+          bash scripts/shot.sh bluesky_after_spoof
+
+          adb shell getprop ro.product.model > screenshots/model.txt
+          adb shell getprop ro.product.brand >> screenshots/model.txt
+
+          # flush guest disk before the emulator is stopped and packed
+          adb shell sync
+          sleep 5
+          echo "run-all finished OK"
+          SCRIPT
+
           chmod +x scripts/*.sh
 
-      - name: Start Emulator, Install Bluesky, then Spoof
+      - name: Start Emulator, Install Bluesky, Spoof
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: ${{ github.event.inputs.api_level || '32' }}
+          api-level: ${{ github.event.inputs.api_level || '33' }}
           target: google_apis
           arch: x86_64
           profile: pixel_6
@@ -316,23 +355,25 @@ jobs:
             bash scripts/patch-avd.sh
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
           disable-animations: true
-          script: |
-            mkdir -p screenshots
+          script: bash scripts/run-all.sh
 
-            # 1) Install first + icon screenshot
-            bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt
+      - name: Pack backup (AVD + emulator + system image)
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          rm -rf "$HOME"/.android/avd/*.avd/*.lock
+          ls -la "$HOME/.android/avd"
+          du -sh "$HOME/.android/avd" "$SDK/emulator" "$SDK/system-images/android-${API_LEVEL}"
+          mkdir -p "$RUNNER_TEMP/backup"
+          OUT="$RUNNER_TEMP/backup/${CHOICE}.tar.zst"
+          tar -S -C / -cf - "${HOME#/}/.android/avd" "${SDK#/}/emulator" "${SDK#/}/system-images/android-${API_LEVEL}" | zstd -T0 -3 -o "$OUT"
+          ls -l "$OUT"
 
-            # 2) Spoof the selected device (reboots), then confirm Bluesky is still there
-            bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt
-
-            adb shell wm size ${SCREEN_W}x${SCREEN_H}
-            adb shell wm density ${SCREEN_DPI}
-            adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' > screenshots/bluesky_package_after_spoof.txt || true
-            bash scripts/shot.sh bluesky_after_spoof
-
-            adb shell getprop ro.product.model > screenshots/model.txt
-            adb shell getprop ro.product.brand >> screenshots/model.txt
-            ls -l screenshots
+      - name: Upload backup to Mega
+        run: |
+          OUT="$RUNNER_TEMP/backup/${CHOICE}.tar.zst"
+          timeout 3300 rclone copyto "$OUT" "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${CHOICE}.tar.zst" --retries 5 -v --stats 20s --stats-one-line
+          echo "== Backups now on Mega =="
+          rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}"
 
       - name: Upload Screenshots
         if: always()
