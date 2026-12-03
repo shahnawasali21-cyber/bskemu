@@ -31,13 +31,12 @@ on:
 jobs:
   install-bluesky:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CHOICE: ${{ github.event.inputs.device || 'Infinix Smart 8 Plus' }}
       BUILD_OVERRIDE: ${{ github.event.inputs.build_number }}
       RCLONE_REMOTE: mega
-      MEGA_FOLDER: blueskyapk
-      MEGA_FILE: bluesky-backup.zip
+      MEGA_FILE: blueskyapk/bluesky-backup.zip
 
     steps:
       - name: Checkout
@@ -96,13 +95,13 @@ jobs:
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
         run: |
           mkdir -p ~/.config/rclone apk
-          printf '%s' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
-          rclone copy "${RCLONE_REMOTE}:${MEGA_FOLDER}/${MEGA_FILE}" apk/ -v
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          timeout 900 rclone copyto "${RCLONE_REMOTE}:${MEGA_FILE}" apk/bluesky-backup.zip --retries 5 -v --stats 10s --stats-one-line
           ls -l apk
-          unzip -o "apk/${MEGA_FILE}" -d apk/bluesky
+          unzip -o apk/bluesky-backup.zip -d apk/bluesky
           echo "== Extracted files =="
           find apk/bluesky -type f \( -name '*.apk' -o -name 'version.txt' \)
-          cat "$(find apk/bluesky -name version.txt | head -n1)" 2>/dev/null || true
 
       - name: Create helper scripts
         run: |
@@ -126,10 +125,93 @@ jobs:
           grep -E '^(hw.device|hw.lcd)' "$CFG"
           SCRIPT
 
-          # ---------- build.prop spoof ----------
+          # ---------- common helpers (same idea as your install-facebook.sh) ----------
+          cat > scripts/common.sh <<'SCRIPT'
+          log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+
+          boot_completed() { [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; }
+
+          wait_boot_completed() {
+            local t0=$SECONDS
+            until boot_completed; do
+              (( SECONDS - t0 > ${1:-420} )) && return 1
+              sleep 2
+            done
+            return 0
+          }
+
+          # sys.boot_completed can be 1 before the package manager answers, so poll pm too
+          wait_pm() {
+            local tries=0
+            until adb shell pm list packages 2>&1 | grep -q '^package:'; do
+              tries=$((tries + 1))
+              (( tries >= ${1:-90} )) && return 1
+              sleep 1
+            done
+            return 0
+          }
+
+          wait_ready() {
+            timeout 300 adb wait-for-device || { log "device never came back"; adb devices; return 1; }
+            wait_boot_completed 420 || { log "boot_completed never reached 1"; adb devices; return 1; }
+            wait_pm 90 || { log "package manager never answered"; return 1; }
+            return 0
+          }
+          SCRIPT
+
+          # ---------- screenshot of the app drawer ----------
+          cat > scripts/shot.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          NAME="${1:-bluesky_installed_icon}"
+          mkdir -p screenshots
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell input keyevent 82
+          adb shell input keyevent KEYCODE_HOME
+          sleep 3
+          adb shell input swipe "$SWIPE_X" "$SWIPE_Y1" "$SWIPE_X" "$SWIPE_Y2" 300
+          sleep 4
+          adb exec-out screencap -p > "screenshots/${NAME}.png"
+          ls -l "screenshots/${NAME}.png"
+          SCRIPT
+
+          # ---------- install Bluesky ----------
+          cat > scripts/install-bluesky.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          source scripts/common.sh
+          mkdir -p screenshots
+
+          wait_ready || { log "ERROR: emulator not ready"; exit 1; }
+          log "emulator ready (boot_completed=1, package manager answering)"
+          log "Device ABI list: $(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+
+          FIRST="$(find apk/bluesky -type f -name '*.apk' | head -n1)"
+          [ -n "$FIRST" ] || { log "ERROR: no apk found"; find apk; exit 1; }
+          APKDIR="$(dirname "$FIRST")"
+          mapfile -t APKS < <(ls "$APKDIR"/*.apk)
+          log "installing ${#APKS[@]} apk file(s):"; printf '  %s\n' "${APKS[@]}"
+
+          if [ "${#APKS[@]}" -eq 1 ]; then
+            adb install -r -g "${APKS[0]}" || { log "ERROR: adb install failed"; exit 1; }
+          else
+            adb install-multiple -r -g "${APKS[@]}" || { log "ERROR: adb install-multiple failed"; exit 1; }
+          fi
+
+          adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee screenshots/bluesky_package.txt
+          [ -s screenshots/bluesky_package.txt ] || { log "ERROR: Bluesky not installed"; exit 1; }
+          log "Bluesky installed"
+
+          wait_pm 90 || log "WARNING: pm slow after install"
+          sleep 10
+          bash scripts/shot.sh bluesky_installed_icon
+          SCRIPT
+
+          # ---------- build.prop spoof (reboots the emulator) ----------
           cat > scripts/set-model.sh <<'SCRIPT'
           #!/usr/bin/env bash
           set -uo pipefail
+          source scripts/common.sh
 
           MODEL="${1:-Infinix Smart 8 Plus}"
           BRAND="${2:-Infinix}"
@@ -139,17 +221,6 @@ jobs:
           CODE="${6:-Infinix-X6526}"
           MARKET="${7:-$MODEL}"
           FP="${BRAND}/${PNAME}/${CODE}:13/TP1A.220624.014/${BUILD}:user/release-keys"
-
-          wait_boot() {
-            sleep 5
-            timeout 300 adb wait-for-device || { echo "device never came back"; adb devices; return 1; }
-            local n=0
-            until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
-              sleep 2; n=$((n+1))
-              if [ "$n" -gt 150 ]; then echo "boot timeout"; adb devices; return 1; fi
-            done
-            sleep 5
-          }
 
           echo "== Patching: $MARKET / $MODEL / $BRAND / $MANUF / build $BUILD / $PNAME / $CODE =="
 
@@ -169,12 +240,12 @@ jobs:
             grep -H -E '^ro\.product\.([a-z_]+\.)?(model|brand|manufacturer|name|device|marketname)=|^ro\.build\.(display\.id|fingerprint)=' "\$f"
           done
           grep -q '^ro\.product\.marketname=' /system/build.prop || echo "ro.product.marketname=${MARKET}" >> /system/build.prop
-          echo "source_order: \$(getprop ro.product.property_source_order)"
           EOF
 
           adb root; sleep 3
           adb disable-verity
-          adb reboot; wait_boot || exit 1
+          adb reboot
+          wait_ready || exit 1
           adb root; sleep 3
           adb remount || { echo "remount failed"; exit 1; }
 
@@ -182,7 +253,8 @@ jobs:
           echo "== Files patched =="
           adb shell sh /data/local/tmp/patch.sh
 
-          adb reboot; wait_boot || exit 1
+          adb reboot
+          wait_ready || exit 1
 
           echo "== Result =="
           adb shell getprop ro.product.model
@@ -191,73 +263,38 @@ jobs:
           adb shell getprop ro.product.name
           adb shell getprop ro.product.device
           adb shell getprop ro.build.display.id
-          adb shell getprop ro.build.fingerprint
-          SCRIPT
-
-          # ---------- Install Bluesky split APKs + icon screenshot ----------
-          cat > scripts/install-bluesky.sh <<'SCRIPT'
-          #!/usr/bin/env bash
-          set -uo pipefail
-          OUT="screenshots"
-          mkdir -p "$OUT"
-
-          BASE="$(find apk -type f -name base.apk | head -n1)"
-          if [ -z "$BASE" ]; then echo "base.apk not found"; find apk; exit 1; fi
-          APKDIR="$(dirname "$BASE")"
-          mapfile -t APKS < <(ls "$APKDIR"/*.apk)
-          echo "APK files to install:"; printf '  %s\n' "${APKS[@]}"
-
-          ABIS="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
-          echo "Device ABI list: $ABIS"
-
-          if ! adb install-multiple -r -d "${APKS[@]}"; then
-            echo "Full install failed (no ARM support on this image). Retrying without the ARM split."
-            mapfile -t APKS2 < <(ls "$APKDIR"/*.apk | grep -v -E 'armeabi|arm64')
-            adb install-multiple -r -d "${APKS2[@]}" || { echo "INSTALL FAILED"; exit 1; }
-          fi
-
-          echo "== Installed Bluesky packages =="
-          adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee "$OUT/bluesky_package.txt"
-
-          adb shell input keyevent KEYCODE_HOME
-          sleep 3
-          adb shell input swipe "$SWIPE_X" "$SWIPE_Y1" "$SWIPE_X" "$SWIPE_Y2" 300
-          sleep 4
-          adb exec-out screencap -p > "$OUT/bluesky_installed_icon.png"
           SCRIPT
 
           chmod +x scripts/*.sh
 
-      - name: Start Emulator, Spoof, Install Bluesky
+      - name: Start Emulator, Install Bluesky, then Spoof
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 33
+          api-level: 30
           target: google_apis
           arch: x86_64
           profile: pixel_6
-          ram-size: 4096M
-          disk-size: 8G
           cores: 2
+          ram-size: 2048M
+          disk-size: 8G
+          emulator-boot-timeout: 600
           pre-emulator-launch-script: |
             bash scripts/patch-avd.sh
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -no-metrics -writable-system
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot-save -writable-system
           disable-animations: true
           script: |
             mkdir -p screenshots
 
-            bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt || echo "Model patch failed, continuing"
-            adb shell "settings put global device_name '$DEVICE_MARKET'" || true
+            # 1) Install first (same boot flow as your working Facebook build) + icon screenshot
+            bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt
+
+            # 2) Spoof the selected device (reboots), then confirm Bluesky is still there
+            bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt
 
             adb shell wm size ${SCREEN_W}x${SCREEN_H}
             adb shell wm density ${SCREEN_DPI}
-            adb shell settings put global stay_on_while_plugged_in 7
-            adb shell settings put global hide_error_dialogs 1
-            adb shell input keyevent KEYCODE_WAKEUP
-            adb shell input keyevent 82
-            adb shell input keyevent KEYCODE_HOME
-            sleep 10
-
-            bash scripts/install-bluesky.sh 2>&1 | tee screenshots/install_log.txt
+            adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' > screenshots/bluesky_package_after_spoof.txt
+            bash scripts/shot.sh bluesky_after_spoof
 
             adb shell getprop ro.product.model > screenshots/model.txt
             adb shell getprop ro.product.brand >> screenshots/model.txt
