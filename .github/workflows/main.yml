@@ -31,7 +31,7 @@ on:
 jobs:
   install-bluesky:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       CHOICE: ${{ github.event.inputs.device || 'Infinix Smart 8 Plus' }}
       BUILD_OVERRIDE: ${{ github.event.inputs.build_number }}
@@ -141,12 +141,12 @@ jobs:
           FP="${BRAND}/${PNAME}/${CODE}:13/TP1A.220624.014/${BUILD}:user/release-keys"
 
           wait_boot() {
-            sleep 10
+            sleep 5
+            timeout 300 adb wait-for-device || { echo "device never came back"; adb devices; return 1; }
             local n=0
-            until [ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
-              adb reconnect offline >/dev/null 2>&1 || true
-              sleep 5; n=$((n+1))
-              if [ "$n" -gt 60 ]; then echo "boot timeout"; adb devices; return 1; fi
+            until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+              sleep 2; n=$((n+1))
+              if [ "$n" -gt 150 ]; then echo "boot timeout"; adb devices; return 1; fi
             done
             sleep 5
           }
@@ -209,11 +209,12 @@ jobs:
 
           ABIS="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
           echo "Device ABI list: $ABIS"
-          if ! echo "$ABIS" | grep -q 'armeabi-v7a\|arm64-v8a'; then
-            echo "WARNING: this image has no ARM translation; the armeabi_v7a split will not install."
-          fi
 
-          adb install-multiple -r -d "${APKS[@]}" || { echo "INSTALL FAILED"; exit 1; }
+          if ! adb install-multiple -r -d "${APKS[@]}"; then
+            echo "Full install failed (no ARM support on this image). Retrying without the ARM split."
+            mapfile -t APKS2 < <(ls "$APKDIR"/*.apk | grep -v -E 'armeabi|arm64')
+            adb install-multiple -r -d "${APKS2[@]}" || { echo "INSTALL FAILED"; exit 1; }
+          fi
 
           echo "== Installed Bluesky packages =="
           adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee "$OUT/bluesky_package.txt"
@@ -230,7 +231,7 @@ jobs:
       - name: Start Emulator, Spoof, Install Bluesky
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 30
+          api-level: 33
           target: google_apis
           arch: x86_64
           profile: pixel_6
@@ -244,7 +245,7 @@ jobs:
           script: |
             mkdir -p screenshots
 
-            timeout 900 bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt || echo "Model patch failed, continuing"
+            bash scripts/set-model.sh "$DEVICE_MODEL" "$DEVICE_BRAND" "$DEVICE_MANUF" "$DEVICE_BUILD" "$DEVICE_PNAME" "$DEVICE_CODE" "$DEVICE_MARKET" 2>&1 | tee screenshots/set_model_log.txt || echo "Model patch failed, continuing"
             adb shell "settings put global device_name '$DEVICE_MARKET'" || true
 
             adb shell wm size ${SCREEN_W}x${SCREEN_H}
