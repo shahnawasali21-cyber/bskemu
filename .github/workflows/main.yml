@@ -31,6 +31,7 @@ on:
           - "32"
           - "33"
           - "34"
+          - "35"
       build_number:
         description: "Optional: override Build number (leave empty to use the preset; avoid | and &)"
         required: false
@@ -160,7 +161,6 @@ jobs:
           }
 
           # Wait until adb reports state "device". If it stays offline, restart the adb server
-          # every ~60s (untested idea for the post-reboot "offline" hang).
           wait_device() {
             local n=0
             until [ "$(adb get-state 2>/dev/null | tr -d '\r')" = "device" ]; do
@@ -209,7 +209,8 @@ jobs:
           wait_ready || { log "ERROR: emulator not ready"; exit 1; }
           log "emulator ready (boot_completed=1, package manager answering)"
           log "Android SDK level: $(adb shell getprop ro.build.version.sdk | tr -d '\r')"
-          log "Device ABI list: $(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          DEVICE_ABIS="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          log "Device ABI list: $DEVICE_ABIS"
 
           FIRST="$(find apk/bluesky -type f -name '*.apk' | head -n1)"
           [ -n "$FIRST" ] || { log "ERROR: no apk found"; find apk; exit 1; }
@@ -217,10 +218,18 @@ jobs:
           mapfile -t APKS < <(ls "$APKDIR"/*.apk)
           log "installing ${#APKS[@]} apk file(s):"; printf '  %s\n' "${APKS[@]}"
 
+          # Which CPU splits are in the zip? (a universal/x86_64 bundle should list x86_64)
+          log "CPU splits in zip:"
+          ls "$APKDIR" | grep -i -E 'x86|arm' || log "  (none named x86/arm - single universal apk or no native split)"
+
           if [ "${#APKS[@]}" -eq 1 ]; then
             adb install -r -g "${APKS[0]}" || { log "ERROR: adb install failed"; exit 1; }
           else
-            adb install-multiple -r -g "${APKS[@]}" || { log "ERROR: adb install-multiple failed"; exit 1; }
+            adb install-multiple -r -g "${APKS[@]}" || {
+              log "ERROR: adb install-multiple failed."
+              log "If the error says NO_MATCHING_ABIS, the zip has no CPU split this emulator can run (device ABIs: $DEVICE_ABIS)."
+              exit 1
+            }
           fi
 
           adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' | tee screenshots/bluesky_package.txt
@@ -318,7 +327,7 @@ jobs:
 
             adb shell wm size ${SCREEN_W}x${SCREEN_H}
             adb shell wm density ${SCREEN_DPI}
-            adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' > screenshots/bluesky_package_after_spoof.txt
+            adb shell pm list packages | tr -d '\r' | grep -i -E 'bluesky|bsky' > screenshots/bluesky_package_after_spoof.txt || true
             bash scripts/shot.sh bluesky_after_spoof
 
             adb shell getprop ro.product.model > screenshots/model.txt
