@@ -1,0 +1,166 @@
+name: Restore Bluesky Backup + Launch
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Which device backup to restore (same name used when the backup was made)"
+        type: choice
+        default: "Infinix Smart 8 Plus"
+        options:
+          - "Infinix Smart 8 Plus"
+          - "Infinix Hot 40 Pro"
+          - "Infinix Note 30"
+          - "Samsung Galaxy S24 Ultra"
+          - "Samsung Galaxy S23"
+          - "Samsung Galaxy A54 5G"
+          - "Samsung Galaxy A15"
+          - "Samsung Galaxy M34 5G"
+          - "vivo V29"
+          - "vivo V27"
+          - "vivo Y36"
+          - "vivo Y27"
+          - "vivo X90 Pro"
+
+jobs:
+  restore-launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CHOICE: ${{ github.event.inputs.device }}
+      RCLONE_REMOTE: mega
+      MEGA_BACKUP_DIR: blueskybackup
+      PKG: xyz.blueskyweb.app
+
+    steps:
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install rclone
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone version
+
+      - name: Download backup from Mega
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          mkdir -p ~/.config/rclone "$RUNNER_TEMP/backup"
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+          echo "== Backups on Mega =="
+          rclone lsl "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}" || true
+          timeout 3000 rclone copyto "${RCLONE_REMOTE}:${MEGA_BACKUP_DIR}/${CHOICE}.tar.zst" "$RUNNER_TEMP/backup/restore.tar.zst" --retries 5 -v --stats 20s --stats-one-line
+          ls -l "$RUNNER_TEMP/backup"
+
+      - name: Extract backup
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          sudo rm -rf "$SDK/emulator"
+          rm -rf "$HOME/.android/avd"
+          zstd -dc "$RUNNER_TEMP/backup/restore.tar.zst" | sudo tar -C / -xf -
+          rm -f "$RUNNER_TEMP/backup/restore.tar.zst"
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.android"
+          ls -la "$HOME/.android/avd"
+          ls "$SDK/system-images"
+          df -h /
+
+      - name: Boot restored emulator, launch Bluesky, screenshot
+        run: |
+          set -uo pipefail
+          SDK=/usr/local/lib/android/sdk
+          export ANDROID_SDK_ROOT="$SDK" ANDROID_HOME="$SDK" ANDROID_AVD_HOME="$HOME/.android/avd"
+          export PATH="$SDK/platform-tools:$PATH"
+          mkdir -p screenshots
+
+          log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+
+          AVD="$(ls "$HOME/.android/avd" | grep '\.ini$' | head -n1 | sed 's/\.ini$//')"
+          [ -n "$AVD" ] || { log "ERROR: no AVD found in backup"; exit 1; }
+          log "AVD: $AVD"
+
+          adb start-server
+          nohup "$SDK/emulator/emulator" -avd "$AVD" -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics -no-snapshot -writable-system > screenshots/emulator.log 2>&1 &
+
+          # wait for adb, restarting the adb server if it stays offline
+          n=0
+          until [ "$(adb get-state 2>/dev/null | tr -d '\r')" = "device" ]; do
+            n=$((n + 1))
+            if (( n > 200 )); then log "ERROR: emulator never came online"; adb devices; tail -n 40 screenshots/emulator.log; exit 1; fi
+            if (( n % 30 == 0 )); then adb kill-server >/dev/null 2>&1; adb start-server >/dev/null 2>&1; fi
+            sleep 2
+          done
+          log "adb device online"
+
+          t0=$SECONDS
+          until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            (( SECONDS - t0 > 420 )) && { log "ERROR: boot_completed never reached 1"; exit 1; }
+            sleep 2
+          done
+          tries=0
+          until adb shell pm list packages 2>&1 | grep -q '^package:'; do
+            tries=$((tries + 1)); (( tries >= 90 )) && { log "ERROR: package manager never answered"; exit 1; }
+            sleep 1
+          done
+          log "emulator booted and package manager answering"
+
+          log "== device identity after restore =="
+          adb shell getprop ro.product.model | tr -d '\r'
+          adb shell getprop ro.product.brand | tr -d '\r'
+          adb shell getprop ro.product.manufacturer | tr -d '\r'
+          adb shell getprop ro.build.version.sdk | tr -d '\r'
+          adb shell getprop ro.product.model | tr -d '\r' > screenshots/model_after_restore.txt
+
+          adb shell pm list packages | tr -d '\r' | grep "$PKG" || { log "ERROR: $PKG not installed in restored emulator"; exit 1; }
+
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell input keyevent 82
+          adb shell input keyevent KEYCODE_HOME
+          sleep 5
+
+          is_foreground() {
+            adb shell dumpsys window 2>/dev/null | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' | grep -q "$PKG"
+          }
+
+          log "launching $PKG"
+          adb shell am force-stop "$PKG"
+          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1
+
+          launched=0
+          for i in $(seq 1 45); do
+            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')"
+            if [ -n "$PID" ] && is_foreground; then launched=1; break; fi
+            sleep 2
+          done
+
+          if [ "$launched" -eq 1 ]; then
+            log "Bluesky is running (pid $PID) and in the foreground; waiting 10s to confirm it stays up"
+            sleep 10
+            PID="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r')"
+            if [ -n "$PID" ] && is_foreground; then
+              adb exec-out screencap -p > screenshots/bluesky_launched.png
+              adb shell dumpsys window | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' > screenshots/focus.txt
+              log "VERIFIED: Bluesky launched and still foreground. Screenshot saved."
+              adb emu kill || true
+              exit 0
+            fi
+          fi
+
+          log "FAILED: Bluesky did not stay launched"
+          adb exec-out screencap -p > screenshots/launch_FAILED.png
+          adb logcat -d -b crash 2>/dev/null | tail -n 60 > screenshots/crash_log.txt || true
+          adb shell dumpsys window | tr -d '\r' | grep -E 'mCurrentFocus|mFocusedApp' > screenshots/focus.txt || true
+          adb emu kill || true
+          exit 1
+
+      - name: Upload Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluesky-launch
+          path: screenshots/
+          if-no-files-found: warn
+          retention-days: 7
