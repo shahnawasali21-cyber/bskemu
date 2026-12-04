@@ -19,11 +19,17 @@ DEVICES = [
 
 
 def norm_status(s):
-    return re.sub(r"[^a-z]", "", (s or "").lower())
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
 def is_done(row):
     return norm_status(row.get("status")) == "loggedin"
+
+
+def is_blocked(row):
+    """Failures that retrying cannot fix until the data is corrected."""
+    n = norm_status(row.get("status"))
+    return any(k in n for k in ("wrongpassword", "suspended", "2fa"))
 
 
 def load():
@@ -71,16 +77,25 @@ def get_row(idx):
     return rows[idx - 1]
 
 
-def cmd_pending(mode, limit):
+def cmd_pending(mode, limit, include_blocked):
     rows, _ = load()
-    out = []
+    out, skipped = [], 0
     for i, r in enumerate(rows, 1):
         done = is_done(r)
-        if (mode == "pending" and not done) or (mode == "loggedin" and done):
+        if mode == "loggedin":
+            if done:
+                out.append(i)
+        else:
+            if done:
+                continue
+            if is_blocked(r) and not include_blocked:
+                skipped += 1
+                continue
             out.append(i)
     if limit > 0:
         out = out[:limit]
-    print(f"{len(rows)} account row(s), {len(out)} selected for mode '{mode}'", file=sys.stderr)
+    print(f"{len(rows)} account row(s), {len(out)} selected for mode '{mode}', "
+          f"{skipped} skipped (wrong password / suspended / 2FA)", file=sys.stderr)
     print(json.dumps(out))
 
 
@@ -147,7 +162,7 @@ def main():
         sys.exit(__doc__)
     cmd, a = sys.argv[1], sys.argv[2:]
     if cmd == "pending":
-        mode, limit, i = "pending", 0, 0
+        mode, limit, include_blocked, i = "pending", 0, False, 0
         while i < len(a):
             if a[i] == "--mode":
                 mode = a[i + 1]; i += 2
@@ -157,9 +172,11 @@ def main():
                 except ValueError:
                     limit = 0
                 i += 2
+            elif a[i] == "--include-blocked":
+                include_blocked = True; i += 1
             else:
                 i += 1
-        cmd_pending(mode, limit)
+        cmd_pending(mode, limit, include_blocked)
     elif cmd == "get":
         cmd_get(int(a[0]))
     elif cmd == "device":
