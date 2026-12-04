@@ -35,6 +35,10 @@ on:
         description: "Max accounts to process this run (0 = all pending)"
         required: false
         default: "0"
+      retry_blocked:
+        description: "Also retry rows marked wrong password / suspended / 2FA (normally skipped until you fix them)"
+        type: boolean
+        default: false
       build_number:
         description: "Optional: override Build number (leave empty to use the preset; avoid | and &)"
         required: false
@@ -54,8 +58,11 @@ jobs:
         id: p
         env:
           LIMIT: ${{ github.event.inputs.limit || '0' }}
+          RETRY_BLOCKED: ${{ github.event.inputs.retry_blocked || 'false' }}
         run: |
-          ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode pending --limit "$LIMIT")"
+          EXTRA=""
+          if [ "$RETRY_BLOCKED" = "true" ]; then EXTRA="--include-blocked"; fi
+          ROWS="$(python3 blueskyworkflow/csvtool.py pending --mode pending --limit "$LIMIT" $EXTRA)"
           echo "Row numbers to process: $ROWS"
           echo "rows=$ROWS" >> "$GITHUB_OUTPUT"
 
@@ -354,7 +361,7 @@ jobs:
           if python3 blueskyworkflow/bsky_ui.py login screenshots; then
             echo "login OK: $(cat screenshots/login_reason.txt)"
           else
-            echo "ABORT: login failed: $(cat screenshots/login_reason.txt 2>/dev/null)"; exit 1
+            echo "ABORT: $(cat screenshots/login_status.txt 2>/dev/null) - $(cat screenshots/login_reason.txt 2>/dev/null)"; exit 1
           fi
 
           # make sure the session is written to disk before the emulator is stopped and packed
@@ -389,7 +396,7 @@ jobs:
         id: login
         if: always()
         run: |
-          S="$(cat screenshots/login_status.txt 2>/dev/null || echo failed)"
+          S="$(cat screenshots/login_status.txt 2>/dev/null || echo 'failed - emulator error')"
           echo "status=$S" >> "$GITHUB_OUTPUT"
           echo "login status: $S"
           echo "reason: $(cat screenshots/login_reason.txt 2>/dev/null || echo 'emulator step ended before login finished')"
@@ -426,8 +433,10 @@ jobs:
           LOGIN_STATUS: ${{ steps.login.outputs.status }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
         run: |
-          FINAL=failed
-          if [ "$LOGIN_STATUS" = "logged in" ] && [ "$UPLOAD_OUTCOME" = "success" ]; then FINAL="logged in"; fi
+          FINAL="${LOGIN_STATUS:-failed - emulator error}"
+          if [ "$LOGIN_STATUS" = "logged in" ] && [ "$UPLOAD_OUTCOME" != "success" ]; then
+            FINAL="failed - backup upload"
+          fi
           python3 blueskyworkflow/csvtool.py result "$IDX" "$FINAL" "${CHOICE:-}" results
 
       - name: Upload screenshots
